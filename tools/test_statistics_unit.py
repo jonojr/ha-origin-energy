@@ -39,30 +39,36 @@ def check(label, got, want) -> None:
         print(f"  FAIL {label}\n         got  {got!r}\n         want {want!r}")
 
 
-def point(hour, energy, cost=None, offset="+10:00", day=22):
+def point(hour, energy, cost=None, offset="+10:00", day=22, export=None, earnings=None):
     """One data point; energy=None models a MISSING bucket."""
     return {
         "type": "ACTUAL" if energy is not None else "MISSING",
         "startDate": f"2026-07-{day:02d}T{hour:02d}:00:00.000{offset}",
         "totalConsumedEnergy": energy,
         "totalCost": cost,
+        "totalFeedInEnergy": export,
+        "totalEarnings": earnings,
     }
 
 
-def window(points, consumption_unit="WATT_HOUR", cost_unit="CENT"):
+def window(points, consumption_unit="WATT_HOUR", cost_unit="CENT", feed_in=False):
     return UsageWindow(
         points=points,
         last_reading_date=None,
         consumption_unit=consumption_unit,
         cost_unit=cost_unit,
-        has_feed_in=False,
+        has_feed_in=feed_in,
         has_missing_points=any(p["totalConsumedEnergy"] is None for p in points),
     )
 
 
-def build(result, cursor):
+def build_all(result, cursor):
     # Unbound: the method reads nothing off self.
     return OriginEnergyCoordinator._build_statistics(None, result, cursor)
+
+
+def build(result, cursor):
+    return build_all(result, cursor)[:2]
 
 
 def main() -> None:
@@ -99,6 +105,23 @@ def main() -> None:
     cursor = _ImportCursor()
     _, cost = build(window([point(1, 493)]), cursor)
     check("treats a null cost as zero", cost[0]["state"], 0.0)
+
+    print("\nsolar export and earnings")
+    cursor = _ImportCursor()
+    solar = [point(11, 100, export=1500, earnings=7.5), point(12, 0, export=2500, earnings=12.5)]
+    _, _, export, earnings = build_all(window(solar, feed_in=True), cursor)
+    check("converts export to kWh", [e["state"] for e in export], [1.5, 2.5])
+    check("accumulates export", [e["sum"] for e in export], [1.5, 4.0])
+    check("converts earnings to dollars", [round(e["state"], 5) for e in earnings], [0.075, 0.125])
+    check("consumption is unaffected", cursor.consumption_sum, 0.1)
+    _, _, export, _ = build_all(window([point(20, 900)], feed_in=True), cursor)
+    check("an hour with no export is a zero", [e["sum"] for e in export], [4.0])
+    _, _, export, earnings = build_all(
+        window([point(11, 100, export=-1500, earnings=-7.5)], feed_in=True), _ImportCursor()
+    )
+    check("a negative sign is dropped", (export[0]["state"], round(earnings[0]["state"], 5)), (1.5, 0.075))
+    _, _, export, earnings = build_all(window([point(1, 100)]), _ImportCursor())
+    check("no solar, no statistics", (export, earnings), ([], []))
 
     print("\ndeclared units are honoured")
     cursor = _ImportCursor()

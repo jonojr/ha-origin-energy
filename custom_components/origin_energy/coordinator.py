@@ -57,6 +57,7 @@ from .auth import (
 from .const import (
     CONF_AGREEMENT_ID,
     CONF_BACKFILL_COMPLETE,
+    CONF_EXPORT_BACKFILL_COMPLETE,
     CONF_SESSION_COOKIE,
     CONF_TIME_UNIT,
     CONF_TIMEZONE,
@@ -144,6 +145,8 @@ class _ImportCursor:
 
     consumption_sum: float = 0.0
     cost_sum: float = 0.0
+    export_sum: float = 0.0
+    earnings_sum: float = 0.0
     last_start: datetime | None = None
     written: int = 0
 
@@ -174,6 +177,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         id_prefix = statistic_slug(self.agreement_id)
         self.consumption_statistic_id = f"{DOMAIN}:{id_prefix}_energy_consumption"
         self.cost_statistic_id = f"{DOMAIN}:{id_prefix}_energy_cost"
+        self.export_statistic_id = f"{DOMAIN}:{id_prefix}_energy_export"
+        self.earnings_statistic_id = f"{DOMAIN}:{id_prefix}_energy_earnings"
 
         self._backfill_task: asyncio.Task[None] | None = None
         # Guards the statistics import so a background backfill and a
@@ -329,11 +334,35 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
 
         self.hass.config_entries.async_update_entry(
             self.config_entry,
-            data={**self.config_entry.data, CONF_BACKFILL_COMPLETE: True},
+            data={
+                **self.config_entry.data,
+                CONF_BACKFILL_COMPLETE: True,
+                CONF_EXPORT_BACKFILL_COMPLETE: True,
+            },
         )
         _LOGGER.info(
             "Origin Energy history backfill complete, %d points imported",
             cursor.written,
+        )
+
+    async def _async_backfill_export(self) -> None:
+        """Import solar history for an entry that predates solar support.
+
+        Consumption and cost are left alone: they are already there, and
+        rewriting them from a later start would reset their sums.
+        """
+        start = await self._async_history_start()
+        _LOGGER.debug("Backfilling Origin Energy solar export from %s", start)
+        cursor = await self._async_baseline_cursor(start) or _ImportCursor()
+        await self._async_import(
+            start, dt_util.now(self.timezone), cursor, export_only=True
+        )
+        # Statistics are written from a queue. The caller reads these sums back
+        # straight away, so they have to be in the database first.
+        await get_instance(self.hass).async_block_till_done()
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            data={**self.config_entry.data, CONF_EXPORT_BACKFILL_COMPLETE: True},
         )
 
     async def _async_history_start(self) -> datetime:
@@ -386,6 +415,11 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         probe = await api.async_get_usage(
             self.agreement_id, now - timedelta(days=2), now, self.time_unit
         )
+        if probe.has_feed_in and not self.config_entry.data.get(
+            CONF_EXPORT_BACKFILL_COMPLETE
+        ):
+            await self._async_backfill_export()
+
         last_reading = probe.last_reading_date
         if last_reading is not None:
             _LOGGER.debug(
@@ -404,8 +438,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             # window, so re-deriving them would corrupt the series. Fall
             # back to appending only what is genuinely new.
             _LOGGER.debug("No baseline before %s, appending new points only", start)
-            consumption_sum, cost_sum = await self._async_sums_at(last_point)
-            cursor = _ImportCursor(consumption_sum, cost_sum, last_point)
+            cursor = await self._async_sums_at(last_point)
             start = last_point
 
         cursor = await self._async_import(start, end, cursor)
@@ -425,7 +458,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             self.hass,
             start - timedelta(days=BASELINE_LOOKBACK_DAYS),
             start,
-            {self.consumption_statistic_id, self.cost_statistic_id},
+            self._statistic_ids,
             "hour",
             None,
             {"sum"},
@@ -434,21 +467,35 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         if not consumption_rows:
             return None
 
-        cost_rows = rows.get(self.cost_statistic_id) or []
+        def _sum(statistic_id: str) -> float:
+            entries = rows.get(statistic_id) or []
+            return float(entries[-1]["sum"]) if entries else 0.0
+
         return _ImportCursor(
-            consumption_sum=float(consumption_rows[-1]["sum"]),
-            cost_sum=float(cost_rows[-1]["sum"]) if cost_rows else 0.0,
+            consumption_sum=_sum(self.consumption_statistic_id),
+            cost_sum=_sum(self.cost_statistic_id),
+            export_sum=_sum(self.export_statistic_id),
+            earnings_sum=_sum(self.earnings_statistic_id),
             last_start=None,
         )
 
-    async def _async_sums_at(self, instant: datetime) -> tuple[float, float]:
+    @property
+    def _statistic_ids(self) -> set[str]:
+        return {
+            self.consumption_statistic_id,
+            self.cost_statistic_id,
+            self.export_statistic_id,
+            self.earnings_statistic_id,
+        }
+
+    async def _async_sums_at(self, instant: datetime) -> _ImportCursor:
         """Running sums at a known-present statistic."""
         rows = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period,
             self.hass,
             instant,
             instant + timedelta(seconds=1),
-            {self.consumption_statistic_id, self.cost_statistic_id},
+            self._statistic_ids,
             "hour",
             None,
             {"sum"},
@@ -458,38 +505,48 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             entries = rows.get(statistic_id) or []
             return float(entries[0]["sum"]) if entries else 0.0
 
-        return _sum(self.consumption_statistic_id), _sum(self.cost_statistic_id)
+        return _ImportCursor(
+            consumption_sum=_sum(self.consumption_statistic_id),
+            cost_sum=_sum(self.cost_statistic_id),
+            export_sum=_sum(self.export_statistic_id),
+            earnings_sum=_sum(self.earnings_statistic_id),
+            last_start=instant,
+        )
 
     # ------------------------------------------------------------------
     # Shared import machinery
     # ------------------------------------------------------------------
 
-    def _statistic_metadata(self) -> tuple[StatisticMetaData, StatisticMetaData]:
-        consumption_metadata = StatisticMetaData(
+    @staticmethod
+    def _energy_metadata(name: str, statistic_id: str) -> StatisticMetaData:
+        return StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
-            name="Origin Energy consumption",
+            name=name,
             source=DOMAIN,
-            statistic_id=self.consumption_statistic_id,
+            statistic_id=statistic_id,
             unit_class=EnergyConverter.UNIT_CLASS,
             unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         )
-        cost_metadata = StatisticMetaData(
+
+    @staticmethod
+    def _money_metadata(name: str, statistic_id: str) -> StatisticMetaData:
+        return StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
-            name="Origin Energy cost",
+            name=name,
             source=DOMAIN,
-            statistic_id=self.cost_statistic_id,
+            statistic_id=statistic_id,
             unit_class=None,
             unit_of_measurement=None,
         )
-        return consumption_metadata, cost_metadata
 
     async def _async_import(
         self,
         start: datetime,
         end: datetime,
         cursor: _ImportCursor,
+        export_only: bool = False,
     ) -> _ImportCursor:
         """Fetch `start`..`end` in windows, writing statistics as they land.
 
@@ -498,7 +555,18 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         memory flat over a multi-year backfill and lets the Energy dashboard
         fill in progressively.
         """
-        consumption_metadata, cost_metadata = self._statistic_metadata()
+        consumption_metadata = self._energy_metadata(
+            "Origin Energy consumption", self.consumption_statistic_id
+        )
+        cost_metadata = self._money_metadata(
+            "Origin Energy cost", self.cost_statistic_id
+        )
+        export_metadata = self._energy_metadata(
+            "Origin Energy solar export", self.export_statistic_id
+        )
+        earnings_metadata = self._money_metadata(
+            "Origin Energy solar earnings", self.earnings_statistic_id
+        )
         window = timedelta(days=chunk_days(self.time_unit))
         window_start = start
 
@@ -510,13 +578,20 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 self.agreement_id, window_start, window_end, self.time_unit
             )
 
-            consumption_stats, cost_stats = self._build_statistics(result, cursor)
-            if consumption_stats:
+            consumption_stats, cost_stats, export_stats, earnings_stats = (
+                self._build_statistics(result, cursor)
+            )
+            if consumption_stats and not export_only:
                 async_add_external_statistics(
                     self.hass, consumption_metadata, consumption_stats
                 )
                 async_add_external_statistics(self.hass, cost_metadata, cost_stats)
                 cursor.written += len(consumption_stats)
+            if export_stats:
+                async_add_external_statistics(self.hass, export_metadata, export_stats)
+                async_add_external_statistics(
+                    self.hass, earnings_metadata, earnings_stats
+                )
 
             window_start = window_end
 
@@ -524,8 +599,17 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
 
     def _build_statistics(
         self, result: UsageWindow, cursor: _ImportCursor
-    ) -> tuple[list[StatisticData], list[StatisticData]]:
+    ) -> tuple[
+        list[StatisticData],
+        list[StatisticData],
+        list[StatisticData],
+        list[StatisticData],
+    ]:
         """Turn one window's data points into statistics rows.
+
+        Returns consumption, cost, solar export and solar earnings. The
+        last two stay empty on accounts without solar, so no statistics are
+        created for them.
 
         Advances the cursor's running sums, which is why points must arrive
         in chronological order.
@@ -535,6 +619,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
 
         consumption_stats: list[StatisticData] = []
         cost_stats: list[StatisticData] = []
+        export_stats: list[StatisticData] = []
+        earnings_stats: list[StatisticData] = []
 
         usable: list[tuple[datetime, dict]] = []
         for point in result.points:
@@ -583,7 +669,24 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 StatisticData(start=start, state=cost_dollars, sum=cursor.cost_sum)
             )
 
-        return consumption_stats, cost_stats
+            if not result.has_feed_in:
+                continue
+
+            # The Energy dashboard wants both of these as positive amounts.
+            export_kwh = abs(point.get("totalFeedInEnergy") or 0) * energy_scale
+            earnings_dollars = abs(point.get("totalEarnings") or 0) * cost_scale
+            cursor.export_sum += export_kwh
+            cursor.earnings_sum += earnings_dollars
+            export_stats.append(
+                StatisticData(start=start, state=export_kwh, sum=cursor.export_sum)
+            )
+            earnings_stats.append(
+                StatisticData(
+                    start=start, state=earnings_dollars, sum=cursor.earnings_sum
+                )
+            )
+
+        return consumption_stats, cost_stats, export_stats, earnings_stats
 
 
 def _scale(table: dict[str, float], unit: str | None, default: str, label: str) -> float:
