@@ -129,7 +129,7 @@ RETRY_BACKOFF_SECONDS = 2
 #     validation, which makes it easy to mistake for an outage.
 #
 # The daily ceiling is not the same for everyone, though: on an account with
-# solar, 90 days of DAILY succeeds and 177 fails with the same opaque error.
+# solar, 95 days of DAILY succeeds and 96 fails with the same opaque error.
 #
 # The configured windows sit below the measured limits so an inclusive end
 # boundary or a DST-lengthened day can't tip a query over.
