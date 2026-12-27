@@ -4,7 +4,11 @@
       "user": {
         "description": "A password can't be used here — Origin's login form is behind bot protection that blocks automated sign-ins.\n\n1. Sign in at originenergy.com.au in your browser (with DevTools closed).\n2. In the same tab, go to {jwks_url} — this just loads a page on the right domain so the cookie becomes visible.\n3. Open DevTools → Application → Cookies → {cookie_origin}.\n4. Copy the value of the `auth0` cookie (not `auth0_compat`) and paste it below.\n\nFull instructions, including a fallback method, are in docs/session-cookie.md.",
         "data": {
-          "session_cookie": "Session cookie (auth0)"
+          "session_cookie": "Session cookie (auth0)",
+          "follow_plan": "Follow this meter when its plan changes"
+        },
+        "data_description": {
+          "follow_plan": "Origin can give your plan a new agreement number when it renews. Turn this on to keep importing when that happens, and to include history from this meter's earlier plans."
         }
       },
       "reauth_confirm": {
@@ -33,10 +37,12 @@
         "title": "Origin Energy options",
         "description": "Origin publishes each day's usage in a single overnight batch, but the time it lands moves around by several hours. Polling more often than once a day means a late batch is still picked up the same day.\n\nEach poll is a single request, and re-reading a day that was already imported is harmless — it just corrects it.",
         "data": {
-          "update_interval_hours": "Update interval (hours)"
+          "update_interval_hours": "Update interval (hours)",
+          "follow_plan": "Follow this meter when its plan changes"
         },
         "data_description": {
-          "update_interval_hours": "How often to check Origin for new usage data. Default is 4 hours; 24 restores the original once-a-day behaviour."
+          "update_interval_hours": "How often to check Origin for new usage data. Default is 4 hours; 24 restores the original once-a-day behaviour.",
+          "follow_plan": "Keeps importing when Origin gives your plan a new agreement number. Your statistics keep their names. Takes effect at the next update."
         }
       }
     }

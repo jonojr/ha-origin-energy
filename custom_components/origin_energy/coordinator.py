@@ -44,8 +44,11 @@ from .api import (
     OriginEnergyApiError,
     UsageWindow,
     chunk_days,
+    meter_id,
+    meter_plans,
     parse_api_datetime,
     pick_service,
+    plan_periods,
 )
 from .auth import (
     OriginEnergyAuthError,
@@ -57,6 +60,8 @@ from .auth import (
 from .const import (
     CONF_AGREEMENT_ID,
     CONF_BACKFILL_COMPLETE,
+    CONF_FOLLOW_PLAN,
+    CONF_METER,
     CONF_SESSION_COOKIE,
     CONF_TIME_UNIT,
     CONF_TIMEZONE,
@@ -84,6 +89,11 @@ COST_TO_DOLLARS = {"CENT": 0.01, "DOLLAR": 1.0}
 # How far back to look for the statistic preceding a re-imported window.
 # Comfortably longer than OVERLAP_DAYS so a daily poll always finds it.
 BASELINE_LOOKBACK_DAYS = 30
+
+# Failed backfills to allow before going on without an earlier agreement that
+# Origin won't return. Until then the whole backfill is retried, because
+# skipping one leaves a gap that nothing fills in later.
+BACKFILL_ATTEMPTS_BEFORE_SKIPPING = 3
 
 # Mint a new access token once the current one is within this of expiring.
 # Tokens last an hour and a long backfill can outlive one, which would
@@ -174,6 +184,12 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         id_prefix = statistic_slug(self.agreement_id)
         self.consumption_statistic_id = f"{DOMAIN}:{id_prefix}_energy_consumption"
         self.cost_statistic_id = f"{DOMAIN}:{id_prefix}_energy_cost"
+
+        # (agreement ID, start) for each plan the meter has been on, when the
+        # follow_plan option is on. Statistic IDs stay on agreement_id
+        # whatever happens here, so the dashboard's wiring survives.
+        self._plans: list[tuple[str, datetime]] = []
+        self._failed_backfills = 0
 
         self._backfill_task: asyncio.Task[None] | None = None
         # Guards the statistics import so a background backfill and a
@@ -269,6 +285,11 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         # the import work, and surfaces as a re-auth prompt.
         await self._async_api()
 
+        try:
+            await self._async_refresh_plans()
+        except OriginEnergyApiError as err:
+            raise UpdateFailed(str(err)) from err
+
         if self.config_entry.data.get(CONF_BACKFILL_COMPLETE):
             try:
                 async with self._import_lock:
@@ -284,6 +305,48 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             self._start_backfill()
 
         return OriginEnergyData(last_updated=dt_util.utcnow())
+
+    # ------------------------------------------------------------------
+    # Following the meter between agreements
+    # ------------------------------------------------------------------
+
+    async def _async_refresh_plans(self) -> None:
+        """Look up which agreements cover the meter, if asked to follow it."""
+        if not self.config_entry.options.get(CONF_FOLLOW_PLAN):
+            self._plans = []
+            return
+
+        api = await self._async_api()
+        services = await api.async_get_services()
+        meter = self.config_entry.data.get(CONF_METER)
+        if meter is None:
+            meter = next(
+                (
+                    meter_id(service)
+                    for service in services
+                    if service.get("agreementId") == self.agreement_id
+                ),
+                None,
+            )
+            if meter is None:
+                _LOGGER.warning(
+                    "Can't tell which meter to follow, so staying with the "
+                    "original Origin Energy agreement"
+                )
+                self._plans = []
+                return
+            self.hass.config_entries.async_update_entry(
+                self.config_entry, data={**self.config_entry.data, CONF_METER: meter}
+            )
+
+        plans = meter_plans(services, meter, dt_util.utcnow())
+        if plans and self._plans and plans[-1][0] != self._plans[-1][0]:
+            _LOGGER.info("Origin Energy moved this meter to a new agreement")
+        self._plans = plans
+
+    @property
+    def _current_agreement_id(self) -> str:
+        return self._plans[-1][0] if self._plans else self.agreement_id
 
     # ------------------------------------------------------------------
     # History backfill
@@ -322,6 +385,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             self.config_entry.async_start_reauth(self.hass)
             return
         except Exception as err:  # noqa: BLE001 - retried on the next update
+            self._failed_backfills += 1
             _LOGGER.warning(
                 "Origin Energy history backfill failed, will retry: %s", err
             )
@@ -345,6 +409,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         accounts that have been running longer than we care to import.
         """
         cap = dt_util.now(self.timezone) - timedelta(days=FIRST_RUN_HISTORY_DAYS)
+        if self._plans:
+            return max(self._plans[0][1], cap)
         try:
             api = await self._async_api()
             services = await api.async_get_services()
@@ -384,7 +450,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         now = dt_util.now(self.timezone)
         api = await self._async_api()
         probe = await api.async_get_usage(
-            self.agreement_id, now - timedelta(days=2), now, self.time_unit
+            self._current_agreement_id, now - timedelta(days=2), now, self.time_unit
         )
         last_reading = probe.last_reading_date
         if last_reading is not None:
@@ -491,7 +557,46 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         end: datetime,
         cursor: _ImportCursor,
     ) -> _ImportCursor:
-        """Fetch `start`..`end` in windows, writing statistics as they land.
+        """Fetch `start`..`end`, from whichever agreement covers each part."""
+        if not self._plans:
+            return await self._async_import_agreement(
+                self.agreement_id, start, end, cursor
+            )
+
+        for agreement_id, first, last in plan_periods(self._plans, start, end):
+            if agreement_id != self._current_agreement_id:
+                # Ranges are inclusive, and the hour of the changeover belongs
+                # to the agreement that starts then.
+                last -= timedelta(seconds=1)
+            try:
+                cursor = await self._async_import_agreement(
+                    agreement_id, first, last, cursor
+                )
+            except OriginEnergyApiError as err:
+                # An agreement that has ended must not stop new readings from
+                # arriving. Regular updates re-read the last few days, so a
+                # passing fault still has several more chances.
+                if agreement_id == self._current_agreement_id or (
+                    not self.config_entry.data.get(CONF_BACKFILL_COMPLETE)
+                    and self._failed_backfills < BACKFILL_ATTEMPTS_BEFORE_SKIPPING
+                ):
+                    raise
+                _LOGGER.warning(
+                    "Skipping %s to %s, which Origin Energy won't return: %s",
+                    first,
+                    last,
+                    err,
+                )
+        return cursor
+
+    async def _async_import_agreement(
+        self,
+        agreement_id: str,
+        start: datetime,
+        end: datetime,
+        cursor: _ImportCursor,
+    ) -> _ImportCursor:
+        """Fetch one agreement in windows, writing statistics as they land.
 
         Origin caps a single query at a few days for sub-daily granularity,
         so long ranges are split. Writing each window as it arrives keeps
@@ -507,7 +612,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             # Re-resolved per window: a long backfill outlives one token.
             api = await self._async_api()
             result = await api.async_get_usage(
-                self.agreement_id, window_start, window_end, self.time_unit
+                agreement_id, window_start, window_end, self.time_unit
             )
 
             consumption_stats, cost_stats = self._build_statistics(result, cursor)

@@ -22,6 +22,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -42,6 +43,8 @@ from .auth import (
 from .const import (
     AUTH_DOMAIN,
     CONF_AGREEMENT_ID,
+    CONF_FOLLOW_PLAN,
+    CONF_METER,
     CONF_SESSION_COOKIE,
     CONF_TIME_UNIT,
     CONF_TIMEZONE,
@@ -61,6 +64,13 @@ STEP_USER_PLACEHOLDERS = {
 }
 
 STEP_USER_DATA_SCHEMA = vol.Schema({vol.Required(CONF_SESSION_COOKIE): str})
+
+
+# Offered at setup as well as under Configure, because it decides how much
+# history the first import brings in.
+SETUP_SCHEMA = STEP_USER_DATA_SCHEMA.extend(
+    {vol.Optional(CONF_FOLLOW_PLAN, default=False): BooleanSelector()}
+)
 
 
 class OriginEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -166,11 +176,14 @@ class OriginEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_create_entry(
                     title=f"Origin Energy ({nmi})" if nmi else "Origin Energy",
                     data=data,
+                    options={
+                        CONF_FOLLOW_PLAN: user_input.get(CONF_FOLLOW_PLAN, False)
+                    },
                 )
 
         return self.async_show_form(
             step_id="user",
-            data_schema=STEP_USER_DATA_SCHEMA,
+            data_schema=SETUP_SCHEMA,
             errors=errors,
             description_placeholders=STEP_USER_PLACEHOLDERS,
         )
@@ -194,7 +207,16 @@ class OriginEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = error
             else:
                 assert data is not None
-                data.pop("nmi", None)
+                nmi = data.pop("nmi", None)
+                entry = self._get_reauth_entry()
+                if entry.options.get(CONF_FOLLOW_PLAN):
+                    # The granularity just read may belong to an agreement
+                    # that has ended.
+                    data.pop(CONF_TIME_UNIT)
+                    if nmi and nmi == entry.data.get(CONF_METER):
+                        # Same meter, even if the agreement this entry started
+                        # on is no longer listed.
+                        data[CONF_AGREEMENT_ID] = entry.data[CONF_AGREEMENT_ID]
                 # Signing in as a different customer would otherwise rewrite
                 # this entry's agreement id, silently pointing years of
                 # statistics at someone else's meter.
@@ -233,7 +255,8 @@ class OriginEnergyOptionsFlow(OptionsFlow):
                     # 4.0 != 4 comparing unequal against the default.
                     CONF_UPDATE_INTERVAL_HOURS: int(
                         user_input[CONF_UPDATE_INTERVAL_HOURS]
-                    )
+                    ),
+                    CONF_FOLLOW_PLAN: user_input[CONF_FOLLOW_PLAN],
                 }
             )
 
@@ -254,7 +277,11 @@ class OriginEnergyOptionsFlow(OptionsFlow):
                             mode=NumberSelectorMode.BOX,
                             unit_of_measurement="hours",
                         )
-                    )
+                    ),
+                    vol.Required(
+                        CONF_FOLLOW_PLAN,
+                        default=self.config_entry.options.get(CONF_FOLLOW_PLAN, False),
+                    ): BooleanSelector(),
                 }
             ),
         )
