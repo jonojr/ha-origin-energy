@@ -131,7 +131,6 @@ class OriginEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_AGREEMENT_ID: service["agreementId"],
                 CONF_TIMEZONE: timezone,
                 CONF_TIME_UNIT: time_unit,
-                "nmi": (service.get("meterPoint") or {}).get("identifier"),
             }, None
         except OriginEnergyBlocked:
             # The cookie may be perfectly good; telling the user to copy it
@@ -162,11 +161,9 @@ class OriginEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                 assert data is not None
                 await self.async_set_unique_id(data[CONF_AGREEMENT_ID])
                 self._abort_if_unique_id_configured()
-                nmi = data.pop("nmi", None)
-                return self.async_create_entry(
-                    title=f"Origin Energy ({nmi})" if nmi else "Origin Energy",
-                    data=data,
-                )
+                # No NMI in the title: titles end up in screenshots and logs,
+                # and the NMI identifies the property.
+                return self.async_create_entry(title="Origin Energy", data=data)
 
         return self.async_show_form(
             step_id="user",
@@ -194,7 +191,6 @@ class OriginEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = error
             else:
                 assert data is not None
-                data.pop("nmi", None)
                 # Signing in as a different customer would otherwise rewrite
                 # this entry's agreement id, silently pointing years of
                 # statistics at someone else's meter.
