@@ -130,6 +130,11 @@ the bucket size, and they report themselves completely differently:
 | **9 elapsed days** | sub-daily only | `EXTERNAL_API_ERROR`, "There was an unexpected error" |
 | **1000 data points** | all | `USER_INPUT_ERROR`, "Range is too large…" |
 
+The daily ceiling varies by account. On one with solar, 90 days of `DAILY`
+succeeded while 177 failed with the opaque `EXTERNAL_API_ERROR`, well short
+of 1000 points. The exact limit in between wasn't measured, so the
+integration asks for 90 days at a time.
+
 The sub-daily cap counts *days*, not points:
 
 ```

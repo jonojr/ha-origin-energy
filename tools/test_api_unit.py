@@ -156,7 +156,7 @@ async def main() -> None:
     print("\nchunk_days")
     check("hourly stays under the 9-day cap", chunk_days("HOURLY"), 7)
     check("half-hourly matches hourly", chunk_days("HALF_HOURLY"), 7)
-    check("daily uses the point ceiling", chunk_days("DAILY"), 900)
+    check("daily stays inside what every account allows", chunk_days("DAILY"), 90)
     check("unknown unit is conservative", chunk_days("WEEKLY"), 7)
 
     print("\npick_time_unit")

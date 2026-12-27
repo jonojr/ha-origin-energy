@@ -128,7 +128,10 @@ RETRY_BACKOFF_SECONDS = 2
 #     backend reports it as an opaque "unexpected error" rather than as
 #     validation, which makes it easy to mistake for an outage.
 #
+# The daily ceiling is not the same for everyone, though: on an account with
+# solar, 90 days of DAILY succeeds and 177 fails with the same opaque error.
+#
 # The configured windows sit below the measured limits so an inclusive end
 # boundary or a DST-lengthened day can't tip a query over.
-MAX_QUERY_DAYS = {"HALF_HOURLY": 7, "HOURLY": 7, "DAILY": 900, "MONTHLY": 900}
+MAX_QUERY_DAYS = {"HALF_HOURLY": 7, "HOURLY": 7, "DAILY": 90, "MONTHLY": 900}
 DEFAULT_QUERY_DAYS = 7
