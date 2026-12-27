@@ -145,7 +145,12 @@ async def async_get_tokens(session: ClientSession) -> OriginEnergyTokens:
     if not match:
         error_match = re.search(r'"error"\s*:\s*"([^"]+)"', text)
         error = error_match.group(1) if error_match else None
-        if error in ("login_required", "consent_required", "interaction_required"):
+        if error in (
+            "login_required",
+            "consent_required",
+            "interaction_required",
+            "mfa_required",
+        ):
             raise OriginEnergySessionExpired(
                 f"Origin Energy session is no longer valid ({error}). Sign in again "
                 "in your browser and import a fresh session cookie."

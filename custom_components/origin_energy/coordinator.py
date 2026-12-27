@@ -310,8 +310,13 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             async with self._import_lock:
                 start = await self._async_history_start()
                 _LOGGER.debug("Backfilling Origin Energy usage from %s", start)
+                # A retry can start later than the attempt it follows, because
+                # the cap on history moves with the clock. Carry on from any
+                # rows before the new start, or the sums would drop back to
+                # zero partway through the series.
+                cursor = await self._async_baseline_cursor(start) or _ImportCursor()
                 cursor = await self._async_import(
-                    start, dt_util.now(self.timezone), _ImportCursor()
+                    start, dt_util.now(self.timezone), cursor
                 )
         except asyncio.CancelledError:
             raise
@@ -344,7 +349,10 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         validFrom is the real floor. FIRST_RUN_HISTORY_DAYS only caps
         accounts that have been running longer than we care to import.
         """
-        cap = dt_util.now(self.timezone) - timedelta(days=FIRST_RUN_HISTORY_DAYS)
+        # On the hour, so that query windows never meet partway through one.
+        cap = dt_util.now(self.timezone).replace(
+            minute=0, second=0, microsecond=0
+        ) - timedelta(days=FIRST_RUN_HISTORY_DAYS)
         try:
             api = await self._async_api()
             services = await api.async_get_services()
@@ -408,7 +416,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             cursor = _ImportCursor(consumption_sum, cost_sum, last_point)
             start = last_point
 
-        cursor = await self._async_import(start, end, cursor)
+        kept = await self._async_amounts_from(start)
+        cursor = await self._async_import(start, end, cursor, kept)
         if not cursor.written:
             _LOGGER.debug("No new Origin Energy usage data since last update")
 
@@ -440,6 +449,32 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             cost_sum=float(cost_rows[-1]["sum"]) if cost_rows else 0.0,
             last_start=None,
         )
+
+    async def _async_amounts_from(
+        self, start: datetime
+    ) -> dict[datetime, tuple[float, float]]:
+        """kWh and dollars already stored for each point from `start` on."""
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            start,
+            None,
+            {self.consumption_statistic_id, self.cost_statistic_id},
+            "hour",
+            None,
+            {"change"},
+        )
+        cost = {
+            row["start"]: row["change"] or 0.0
+            for row in rows.get(self.cost_statistic_id) or []
+        }
+        return {
+            dt_util.utc_from_timestamp(row["start"]): (
+                row["change"] or 0.0,
+                cost.get(row["start"], 0.0),
+            )
+            for row in rows.get(self.consumption_statistic_id) or []
+        }
 
     async def _async_sums_at(self, instant: datetime) -> tuple[float, float]:
         """Running sums at a known-present statistic."""
@@ -490,6 +525,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         start: datetime,
         end: datetime,
         cursor: _ImportCursor,
+        kept: dict[datetime, tuple[float, float]] | None = None,
     ) -> _ImportCursor:
         """Fetch `start`..`end` in windows, writing statistics as they land.
 
@@ -510,7 +546,15 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 self.agreement_id, window_start, window_end, self.time_unit
             )
 
-            consumption_stats, cost_stats = self._build_statistics(result, cursor)
+            consumption_stats, cost_stats = self._build_statistics(
+                result,
+                cursor,
+                {
+                    start: amounts
+                    for start, amounts in (kept or {}).items()
+                    if window_start <= start <= window_end
+                },
+            )
             if consumption_stats:
                 async_add_external_statistics(
                     self.hass, consumption_metadata, consumption_stats
@@ -523,12 +567,20 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         return cursor
 
     def _build_statistics(
-        self, result: UsageWindow, cursor: _ImportCursor
+        self,
+        result: UsageWindow,
+        cursor: _ImportCursor,
+        kept: dict[datetime, tuple[float, float]] | None = None,
     ) -> tuple[list[StatisticData], list[StatisticData]]:
         """Turn one window's data points into statistics rows.
 
         Advances the cursor's running sums, which is why points must arrive
         in chronological order.
+
+        `kept` holds the amounts already stored for this window. A stored
+        point Origin no longer returns keeps its amount: its row would stay
+        in the database either way, and leaving it out of the sums would take
+        its amount off the hour that follows.
         """
         energy_scale = _scale(ENERGY_TO_KWH, result.consumption_unit, "WATT_HOUR", "energy")
         cost_scale = _scale(COST_TO_DOLLARS, result.cost_unit, "CENT", "cost")
@@ -536,7 +588,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         consumption_stats: list[StatisticData] = []
         cost_stats: list[StatisticData] = []
 
-        usable: list[tuple[datetime, dict]] = []
+        usable: list[tuple[datetime, float, float]] = []
         for point in result.points:
             if point.get("totalConsumedEnergy") is None:
                 # A MISSING bucket: either past lastReadingDate or a real
@@ -551,7 +603,20 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             start = dt_util.parse_datetime(point["startDate"])
             if start is None:
                 continue
-            usable.append((start, point))
+            usable.append(
+                (
+                    start,
+                    point["totalConsumedEnergy"] * energy_scale,
+                    (point.get("totalCost") or 0) * cost_scale,
+                )
+            )
+
+        returned = {start for start, _, _ in usable}
+        usable.extend(
+            (start, *amounts)
+            for start, amounts in (kept or {}).items()
+            if start not in returned
+        )
 
         # The gateway is asked for START_DATE_ASC and honours it, but the
         # running sums below are only correct in chronological order, and
@@ -561,14 +626,11 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         # nothing and removes the dependency entirely.
         usable.sort(key=lambda item: item[0])
 
-        for start, point in usable:
+        for start, consumption_kwh, cost_dollars in usable:
             # Skips both the boundary point shared with the previous window
             # and anything already imported.
             if cursor.last_start is not None and start <= cursor.last_start:
                 continue
-
-            consumption_kwh = point["totalConsumedEnergy"] * energy_scale
-            cost_dollars = (point.get("totalCost") or 0) * cost_scale
 
             cursor.consumption_sum += consumption_kwh
             cursor.cost_sum += cost_dollars
