@@ -84,6 +84,20 @@ def main() -> None:
     check("skips null consumption", [c["state"] for c in consumption], [1.0, 0.5])
     check("sum ignores the gap", [c["sum"] for c in consumption], [1.0, 1.5])
 
+    print("\nstored points Origin no longer returns")
+    cursor = _ImportCursor()
+    kept = {
+        dt_util.parse_datetime(f"2026-07-22T0{hour}:00:00+10:00"): (9.0, 0.9)
+        for hour in (1, 2)
+    }
+    consumption, cost = OriginEnergyCoordinator._build_statistics(
+        None, window([point(1, 1000, 10), point(2, None), point(3, 500, 5)]), cursor, kept
+    )
+    check("keeps the stored amount", [c["state"] for c in consumption], [1.0, 9.0, 0.5])
+    check("a returned point still wins", consumption[0]["state"], 1.0)
+    check("the sum never drops", [c["sum"] for c in consumption], [1.0, 10.0, 10.5])
+    check("cost is kept too", [round(c["sum"], 2) for c in cost], [0.1, 1.0, 1.05])
+
     print("\nboundary de-duplication")
     # Origin's ranges are inclusive at both ends, so consecutive windows
     # repeat the shared point; counting it twice would inflate the sum.
