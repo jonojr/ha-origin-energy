@@ -25,8 +25,10 @@ from origin_energy.api import (
     OriginEnergyApiClient,
     OriginEnergyApiError,
     chunk_days,
+    meter_plans,
     format_api_datetime,
     pick_service,
+    plan_periods,
     pick_time_unit,
 )
 
@@ -152,6 +154,48 @@ async def main() -> None:
         pick_service([older, closed])["agreementId"],
         "old",
     )
+
+    print("\nfollowing a meter between agreements")
+
+    def plan(agreement_id, start, active=False, meter="M1"):
+        return {
+            "agreementId": agreement_id,
+            "validFrom": f"{start}T00:00:00+10:00",
+            "active": active,
+            "meterPoint": {"identifier": meter},
+        }
+
+    def at(day):
+        return datetime.fromisoformat(f"{day}T00:00:00+10:00")
+
+    services = [
+        plan("new", "2026-07-01", active=True),
+        plan("elsewhere", "2026-08-01", active=True, meter="M2"),
+        plan("old", "2025-07-01"),
+        plan("cancelled", "2026-09-01"),
+        plan("future", "2027-07-01", active=True),
+    ]
+    plans = meter_plans(services, "M1", at("2026-12-01"))
+    check("oldest first, ending with the live one", [p[0] for p in plans], ["old", "new"])
+    check(
+        "each part goes to the agreement that covers it",
+        plan_periods(plans, at("2026-06-28"), at("2026-07-03")),
+        [
+            ("old", at("2026-06-28"), at("2026-07-01")),
+            ("new", at("2026-07-01"), at("2026-07-03")),
+        ],
+    )
+    check(
+        "agreements outside the range are not asked",
+        [p[0] for p in plan_periods(plans, at("2026-08-01"), at("2026-08-03"))],
+        ["new"],
+    )
+    check(
+        "nothing before the first agreement",
+        plan_periods(plans, at("2025-01-01"), at("2025-08-01"))[0][1],
+        at("2025-07-01"),
+    )
+    check("an unknown meter has no plans", meter_plans(services, "M9", at("2026-12-01")), [])
 
     print("\nchunk_days")
     check("hourly stays under the 9-day cap", chunk_days("HOURLY"), 7)

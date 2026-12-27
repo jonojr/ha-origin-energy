@@ -157,6 +157,12 @@ Measured against a live account, not assumed —
 - **Solar export is not imported.** The API carries feed-in fields and the
   client reads them, but nothing has been verified against an account that
   actually has solar, so they are not written as statistics.
+  With *Follow this meter when its plan changes* turned on at setup, it
+  starts at the meter's first agreement instead, up to two years back.
+- **A renewed plan can be a new agreement.** Origin may give it a new
+  number, which this integration otherwise knows nothing about. Turn on *Follow this meter
+  when its plan changes*, at setup or under **Configure**, to carry on
+  importing into the same statistics. It is off by default.
 - **One meter per entry.** Accounts with several agreements get the active
   one; add a second entry for another.
 

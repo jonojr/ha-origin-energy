@@ -57,6 +57,11 @@ CONF_UPDATE_INTERVAL_HOURS = "update_interval_hours"
 # the backfill restarts from the beginning, so an interrupted one (a
 # restart mid-run) resumes rather than leaving a permanent hole.
 CONF_BACKFILL_COMPLETE = "backfill_complete"
+# Option: keep importing when Origin moves the meter to a new agreement.
+CONF_FOLLOW_PLAN = "follow_plan"
+# The meter being followed, remembered in case its first agreement is ever
+# dropped from the account.
+CONF_METER = "nmi"
 
 # Origin's UsageTimeUnit enum is BILLING, MONTHLY, DAILY, HOURLY,
 # HALF_HOURLY. HOURLY is the sweet spot: HA's external statistics are hourly

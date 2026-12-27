@@ -185,6 +185,49 @@ def pick_time_unit(available: list[str] | None) -> str:
     )
 
 
+def meter_id(service: dict[str, Any]) -> str | None:
+    """The NMI a service supplies."""
+    return (service.get("meterPoint") or {}).get("identifier")
+
+
+def meter_plans(
+    services: list[dict[str, Any]], meter: str, now: datetime
+) -> list[tuple[str, datetime]]:
+    """A meter's agreements as (agreement ID, start), oldest first.
+
+    Origin issues a new agreement ID when a plan is renewed, which can be
+    every year. The new ID covers usage from its start date on. The list
+    ends with the live agreement, so one that hasn't started yet or was
+    cancelled after it is left out.
+    """
+    plans = sorted(
+        (
+            (start, bool(service.get("active")), service["agreementId"])
+            for service in services
+            if meter_id(service) == meter
+            and (start := parse_api_datetime(service.get("validFrom"))) is not None
+            and start <= now
+        ),
+    )
+    live = [index for index, (_, active, _) in enumerate(plans) if active]
+    if live:
+        plans = plans[: live[-1] + 1]
+    return [(agreement_id, start) for start, _, agreement_id in plans]
+
+
+def plan_periods(
+    plans: list[tuple[str, datetime]], start: datetime, end: datetime
+) -> list[tuple[str, datetime, datetime]]:
+    """Split `start`..`end` into the agreement that covers each part of it."""
+    periods = []
+    for index, (agreement_id, plan_start) in enumerate(plans):
+        first = max(start, plan_start)
+        last = min(end, plans[index + 1][1]) if index + 1 < len(plans) else end
+        if first < last:
+            periods.append((agreement_id, first, last))
+    return periods
+
+
 def pick_service(
     services: list[dict[str, Any]], agreement_id: str | None = None
 ) -> dict[str, Any] | None:
