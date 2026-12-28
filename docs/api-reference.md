@@ -133,7 +133,8 @@ the bucket size, and they report themselves completely differently:
 The daily ceiling varies by account. On one with solar, 95 days of `DAILY`
 succeeded while 96 failed with the opaque `EXTERNAL_API_ERROR`, well short
 of 1000 points. The integration asks for 90 days at a time to stay clear of
-it.
+it. Other accounts may allow less, so when Origin refuses a query during an
+import, the integration halves the period and tries again, down to one day.
 
 The sub-daily cap counts *days*, not points:
 

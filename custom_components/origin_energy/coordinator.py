@@ -42,6 +42,7 @@ from homeassistant.util.unit_conversion import EnergyConverter
 from .api import (
     OriginEnergyApiClient,
     OriginEnergyApiError,
+    OriginEnergyQueryRejected,
     UsageWindow,
     chunk_days,
     parse_api_datetime,
@@ -554,6 +555,10 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         so long ranges are split. Writing each window as it arrives keeps
         memory flat over a multi-year backfill and lets the Energy dashboard
         fill in progressively.
+
+        The cap differs between accounts and the error doesn't name it, so a
+        refused window is halved and asked for again, down to a single day.
+        The shorter length is kept for the rest of the import.
         """
         consumption_metadata = self._energy_metadata(
             "Origin Energy consumption", self.consumption_statistic_id
@@ -567,16 +572,31 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         earnings_metadata = self._money_metadata(
             "Origin Energy solar earnings", self.earnings_statistic_id
         )
-        window = timedelta(days=chunk_days(self.time_unit))
+        days = chunk_days(self.time_unit)
         window_start = start
 
         while window_start < end:
-            window_end = min(window_start + window, end)
+            window_end = min(window_start + timedelta(days=days), end)
             # Re-resolved per window: a long backfill outlives one token.
             api = await self._async_api()
-            result = await api.async_get_usage(
-                self.agreement_id, window_start, window_end, self.time_unit
-            )
+            try:
+                result = await api.async_get_usage(
+                    self.agreement_id, window_start, window_end, self.time_unit
+                )
+            except OriginEnergyQueryRejected as err:
+                # The last window can be shorter than `days`, so halve what
+                # was asked for. Whole days keep daily windows aligned.
+                asked = (window_end - window_start) / timedelta(days=1)
+                if asked <= 1:
+                    raise
+                days = max(int(asked / 2), 1)
+                _LOGGER.debug(
+                    "Origin Energy refused %.1f days of usage, trying %d: %s",
+                    asked,
+                    days,
+                    err,
+                )
+                continue
 
             consumption_stats, cost_stats, export_stats, earnings_stats = (
                 self._build_statistics(result, cursor)

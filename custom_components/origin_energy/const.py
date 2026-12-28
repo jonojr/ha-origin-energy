@@ -132,6 +132,8 @@ RETRY_BACKOFF_SECONDS = 2
 # solar, 95 days of DAILY succeeds and 96 fails with the same opaque error.
 #
 # The configured windows sit below the measured limits so an inclusive end
-# boundary or a DST-lengthened day can't tip a query over.
+# boundary or a DST-lengthened day can't tip a query over. They are only where
+# an import starts: other accounts may allow less, so a refused window is
+# halved and retried (see _async_import).
 MAX_QUERY_DAYS = {"HALF_HOURLY": 7, "HOURLY": 7, "DAILY": 90, "MONTHLY": 900}
 DEFAULT_QUERY_DAYS = 7
