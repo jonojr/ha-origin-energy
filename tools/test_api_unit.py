@@ -24,6 +24,7 @@ from origin_energy.const import BROWSER_HEADERS
 from origin_energy.api import (
     OriginEnergyApiClient,
     OriginEnergyApiError,
+    OriginEnergyQueryRejected,
     chunk_days,
     format_api_datetime,
     pick_service,
@@ -156,7 +157,7 @@ async def main() -> None:
     print("\nchunk_days")
     check("hourly stays under the 9-day cap", chunk_days("HOURLY"), 7)
     check("half-hourly matches hourly", chunk_days("HALF_HOURLY"), 7)
-    check("daily uses the point ceiling", chunk_days("DAILY"), 900)
+    check("daily stays under the lowest limit measured", chunk_days("DAILY"), 90)
     check("unknown unit is conservative", chunk_days("WEEKLY"), 7)
 
     print("\npick_time_unit")
@@ -255,6 +256,24 @@ async def main() -> None:
     session = _FakeSession([TimeoutError("slow"), usage_ok()])
     await fetch(session)
     check("retries timeouts", session.calls, 2)
+
+    print("\nwhich failures a shorter range might fix")
+    unauthenticated = graphql_error("UNAUTHENTICATED")
+    for label, responses, want in (
+        ("EXTERNAL_API_ERROR", [graphql_error("EXTERNAL_API_ERROR")] * 3, True),
+        ("INTERNAL_SERVER_ERROR", [graphql_error("INTERNAL_SERVER_ERROR")] * 3, True),
+        ("USER_INPUT_ERROR", [graphql_error("USER_INPUT_ERROR")], True),
+        ("any other GraphQL error", [unauthenticated], False),
+        ("a dropped connection", [aiohttp.ClientError("reset")] * 3, False),
+        ("a timeout", [TimeoutError("slow")] * 3, False),
+        ("HTTP 503", [_FakeResponse(503, {})] * 3, False),
+        ("HTTP 401", [_FakeResponse(401, {})], False),
+    ):
+        try:
+            await fetch(_FakeSession(responses))
+            check(f"{label} raises", False, True)
+        except OriginEnergyApiError as err:
+            check(label, isinstance(err, OriginEnergyQueryRejected), want)
 
     print("\nenvelope parsing")
     window = await fetch(_FakeSession([usage_ok(points=3)]))

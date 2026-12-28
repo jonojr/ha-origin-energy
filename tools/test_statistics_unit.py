@@ -11,8 +11,11 @@ can be exercised directly without standing up Home Assistant.
 Usage:
     docker exec -i homeassistant python3 /tmp/origin_energy_test/test_statistics_unit.py
 """
+import asyncio
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -20,7 +23,12 @@ from homeassistant.components.recorder.statistics import valid_statistic_id
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from origin_energy.api import UsageWindow
+from origin_energy import coordinator as coordinator_module
+from origin_energy.api import (
+    OriginEnergyApiError,
+    OriginEnergyQueryRejected,
+    UsageWindow,
+)
 from origin_energy.coordinator import (
     OriginEnergyCoordinator,
     _ImportCursor,
@@ -39,30 +47,101 @@ def check(label, got, want) -> None:
         print(f"  FAIL {label}\n         got  {got!r}\n         want {want!r}")
 
 
-def point(hour, energy, cost=None, offset="+10:00", day=22):
+def point(hour, energy, cost=None, offset="+10:00", day=22, export=None, earnings=None):
     """One data point; energy=None models a MISSING bucket."""
     return {
         "type": "ACTUAL" if energy is not None else "MISSING",
         "startDate": f"2026-07-{day:02d}T{hour:02d}:00:00.000{offset}",
         "totalConsumedEnergy": energy,
         "totalCost": cost,
+        "totalFeedInEnergy": export,
+        "totalEarnings": earnings,
     }
 
 
-def window(points, consumption_unit="WATT_HOUR", cost_unit="CENT"):
+def window(points, consumption_unit="WATT_HOUR", cost_unit="CENT", feed_in=False):
     return UsageWindow(
         points=points,
         last_reading_date=None,
         consumption_unit=consumption_unit,
         cost_unit=cost_unit,
-        has_feed_in=False,
+        has_feed_in=feed_in,
         has_missing_points=any(p["totalConsumedEnergy"] is None for p in points),
     )
 
 
-def build(result, cursor):
+def build_all(result, cursor):
     # Unbound: the method reads nothing off self.
     return OriginEnergyCoordinator._build_statistics(None, result, cursor)
+
+
+def build(result, cursor):
+    return build_all(result, cursor)[:2]
+
+
+def run_import(total_days, limit_days, time_unit="DAILY", error=OriginEnergyQueryRejected):
+    """Import from a fake account that refuses more than `limit_days` at once.
+
+    Returns the days asked for each time, the rows written, and the error.
+    """
+    first = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    asked, written = [], []
+
+    async def get_usage(agreement_id, start, end, unit):
+        days = (end - start) / timedelta(days=1)
+        asked.append(days)
+        if days > limit_days:
+            raise error("refused")
+        # Both ends inclusive, so neighbouring windows share a point.
+        return window(
+            [
+                {
+                    "startDate": (first + timedelta(days=n)).isoformat(),
+                    "totalConsumedEnergy": 1000,
+                    "totalCost": 10,
+                }
+                for n in range(total_days)
+                if start <= first + timedelta(days=n) <= end
+            ]
+        )
+
+    async def get_api():
+        return SimpleNamespace(async_get_usage=get_usage)
+
+    fake = SimpleNamespace(
+        hass=None,
+        agreement_id="A-1",
+        time_unit=time_unit,
+        consumption_statistic_id="origin_energy:a_energy_consumption",
+        cost_statistic_id="origin_energy:a_energy_cost",
+        export_statistic_id="origin_energy:a_energy_export",
+        earnings_statistic_id="origin_energy:a_energy_earnings",
+        _async_api=get_api,
+        _energy_metadata=lambda name, statistic_id: statistic_id,
+        _money_metadata=lambda name, statistic_id: statistic_id,
+        _build_statistics=lambda *args: OriginEnergyCoordinator._build_statistics(
+            None, *args
+        ),
+    )
+
+    def add(hass, statistic_id, rows):
+        if statistic_id == fake.consumption_statistic_id:
+            written.extend(rows)
+
+    original = coordinator_module.async_add_external_statistics
+    coordinator_module.async_add_external_statistics = add
+    raised = None
+    try:
+        asyncio.run(
+            OriginEnergyCoordinator._async_import(
+                fake, first, first + timedelta(days=total_days), _ImportCursor()
+            )
+        )
+    except OriginEnergyApiError as err:
+        raised = err
+    finally:
+        coordinator_module.async_add_external_statistics = original
+    return asked, written, raised
 
 
 def main() -> None:
@@ -99,6 +178,23 @@ def main() -> None:
     cursor = _ImportCursor()
     _, cost = build(window([point(1, 493)]), cursor)
     check("treats a null cost as zero", cost[0]["state"], 0.0)
+
+    print("\nsolar export and earnings")
+    cursor = _ImportCursor()
+    solar = [point(11, 100, export=1500, earnings=7.5), point(12, 0, export=2500, earnings=12.5)]
+    _, _, export, earnings = build_all(window(solar, feed_in=True), cursor)
+    check("converts export to kWh", [e["state"] for e in export], [1.5, 2.5])
+    check("accumulates export", [e["sum"] for e in export], [1.5, 4.0])
+    check("converts earnings to dollars", [round(e["state"], 5) for e in earnings], [0.075, 0.125])
+    check("consumption is unaffected", cursor.consumption_sum, 0.1)
+    _, _, export, _ = build_all(window([point(20, 900)], feed_in=True), cursor)
+    check("an hour with no export is a zero", [e["sum"] for e in export], [4.0])
+    _, _, export, earnings = build_all(
+        window([point(11, 100, export=-1500, earnings=-7.5)], feed_in=True), _ImportCursor()
+    )
+    check("a negative sign is dropped", (export[0]["state"], round(earnings[0]["state"], 5)), (1.5, 0.075))
+    _, _, export, earnings = build_all(window([point(1, 100)]), _ImportCursor())
+    check("no solar, no statistics", (export, earnings), ([], []))
 
     print("\ndeclared units are honoured")
     cursor = _ImportCursor()
@@ -154,6 +250,25 @@ def main() -> None:
     for raw in ("40318827", "A-1B2C3D4E-4031", "acct/99", "  x  "):
         stat_id = f"origin_energy:{statistic_slug(raw)}_energy_consumption"
         check(f"valid_statistic_id({stat_id})", valid_statistic_id(stat_id), True)
+
+    print("\nshortening a refused window")
+    asked, rows, _ = run_import(100, limit_days=95)
+    check("leaves an accepted length alone", asked, [90, 10])
+    asked, rows, _ = run_import(100, limit_days=30)
+    check("halves until accepted, then keeps it", asked, [90, 45, 22, 22, 22, 22, 12])
+    check("every day is written once", len({r["start"] for r in rows}), len(rows))
+    check("no day is lost", len(rows), 100)
+    check("sums carry on across windows", rows[-1]["sum"], 100.0)
+    asked, rows, _ = run_import(7, limit_days=3, time_unit="HOURLY")
+    check("hourly windows shorten too", asked, [7, 3, 3, 1])
+    asked, _, _ = run_import(20, limit_days=12)
+    check("halves the length asked for, not the maximum", asked, [20, 10, 10])
+    asked, rows, raised = run_import(100, limit_days=0)
+    check("stops at one day", asked, [90, 45, 22, 11, 5, 2, 1])
+    check("then reports the error", isinstance(raised, OriginEnergyQueryRejected), True)
+    asked, _, raised = run_import(100, limit_days=0, error=OriginEnergyApiError)
+    check("other errors are not shortened", asked, [90])
+    check("other errors are reported", type(raised), OriginEnergyApiError)
 
     print("\nlocal offsets are preserved")
     cursor = _ImportCursor()

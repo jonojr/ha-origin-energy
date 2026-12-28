@@ -141,6 +141,10 @@ query AccountUsageQuery($agreementId: String!, $type: ServiceType!, $timeUnit: U
 # once-a-day poll.
 RETRYABLE_ERROR_CODES = frozenset({"INTERNAL_SERVER_ERROR", "EXTERNAL_API_ERROR"})
 
+# Codes the gateway uses for a range over one of its limits. None of them
+# means only that, but a shorter range is worth trying after any of them.
+RANGE_ERROR_CODES = RETRYABLE_ERROR_CODES | {"USER_INPUT_ERROR"}
+
 # The gateway is slow rather than unresponsive when it struggles, so this is
 # generous. Without it aiohttp would allow 5 minutes per attempt, and three
 # attempts could hang an update for a quarter of an hour.
@@ -151,12 +155,20 @@ class OriginEnergyApiError(Exception):
     """Raised on transport or GraphQL-level errors."""
 
 
+class OriginEnergyQueryRejected(OriginEnergyApiError):
+    """The gateway refused a query, possibly because its range is too long."""
+
+
 class _RetryableError(OriginEnergyApiError):
     """A failure that is worth another attempt.
 
     Private: callers only ever see OriginEnergyApiError, since by the time
     one escapes _graphql the retries are already spent.
     """
+
+
+class _RetryableRejection(_RetryableError, OriginEnergyQueryRejected):
+    """A refusal that may be transient, or may be about the range."""
 
 
 @dataclass(frozen=True)
@@ -214,7 +226,7 @@ def pick_service(
 
 
 def chunk_days(time_unit: str) -> int:
-    """Days per query that stay inside Origin's range limit.
+    """Days per query to start with; the import shortens it if refused.
 
     Sub-daily granularities are capped at a handful of days regardless of
     how few points that is, so an HOURLY backfill has to be split far more
@@ -292,7 +304,9 @@ class OriginEnergyApiClient:
         if errors := payload.get("errors"):
             codes = {(err.get("extensions") or {}).get("code") for err in errors}
             if codes & RETRYABLE_ERROR_CODES:
-                raise _RetryableError(str(errors))
+                raise _RetryableRejection(str(errors))
+            if codes & RANGE_ERROR_CODES:
+                raise OriginEnergyQueryRejected(str(errors))
             raise OriginEnergyApiError(str(errors))
 
         return payload["data"]

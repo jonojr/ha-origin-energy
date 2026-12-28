@@ -20,6 +20,8 @@ to the start of your agreement.
 
 - **Hourly** consumption and cost as long-term statistics, ready to select
   in the Energy dashboard.
+- **Solar export and earnings** too, on accounts that have them. Existing
+  installs fill in their solar history on the next update.
 - A **historical backfill** on first run, going back to the day your
   agreement started (or two years, whichever is shorter).
 - **Revisions applied.** Origin restates the last day or two once meter
@@ -114,9 +116,10 @@ consumption**, and in the *Configure grid connection* dialog:
 | Field | Set it to |
 |---|---|
 | **Energy imported from grid** | `Origin Energy consumption` |
-| **Energy exported to grid** | *leave empty* — solar export isn't imported yet |
+| **Energy exported to grid** | `Origin Energy solar export`, or *leave empty* without solar |
 | **Cost tracking** | **Use an entity tracking the total costs** |
 | **Entity with the total costs** | `Origin Energy cost` |
+| **Export compensation** (solar only) | **Use an entity tracking the total compensation** → `Origin Energy solar earnings` |
 | **Type of power measurement** | **No power sensor** |
 
 Then **Save**.
@@ -133,7 +136,9 @@ than starting from today, because the statistics for those months already
 exist.
 
 Statistics are named `origin_energy:<agreement>_energy_consumption` and
-`origin_energy:<agreement>_energy_cost`.
+`origin_energy:<agreement>_energy_cost`, plus
+`origin_energy:<agreement>_energy_export` and
+`origin_energy:<agreement>_energy_earnings` on accounts with solar.
 
 ### If it isn't in the dropdown
 
@@ -154,9 +159,6 @@ Measured against a live account, not assumed —
   Nothing can make this real-time.
 - **History starts at your agreement.** Data does not exist before
   `validFrom`; earlier windows come back as empty buckets, not an error.
-- **Solar export is not imported.** The API carries feed-in fields and the
-  client reads them, but nothing has been verified against an account that
-  actually has solar, so they are not written as statistics.
 - **One meter per entry.** Accounts with several agreements get the active
   one; add a second entry for another.
 

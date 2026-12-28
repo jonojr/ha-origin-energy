@@ -57,6 +57,9 @@ CONF_UPDATE_INTERVAL_HOURS = "update_interval_hours"
 # the backfill restarts from the beginning, so an interrupted one (a
 # restart mid-run) resumes rather than leaving a permanent hole.
 CONF_BACKFILL_COMPLETE = "backfill_complete"
+# Set once solar history has been imported. Separate from the flag above so
+# that entries created before solar export was supported fill theirs in too.
+CONF_EXPORT_BACKFILL_COMPLETE = "export_backfill_complete"
 
 # Origin's UsageTimeUnit enum is BILLING, MONTHLY, DAILY, HOURLY,
 # HALF_HOURLY. HOURLY is the sweet spot: HA's external statistics are hourly
@@ -125,7 +128,12 @@ RETRY_BACKOFF_SECONDS = 2
 #     backend reports it as an opaque "unexpected error" rather than as
 #     validation, which makes it easy to mistake for an outage.
 #
+# The daily ceiling is not the same for everyone, though: on an account with
+# solar, 95 days of DAILY succeeds and 96 fails with the same opaque error.
+#
 # The configured windows sit below the measured limits so an inclusive end
-# boundary or a DST-lengthened day can't tip a query over.
-MAX_QUERY_DAYS = {"HALF_HOURLY": 7, "HOURLY": 7, "DAILY": 900, "MONTHLY": 900}
+# boundary or a DST-lengthened day can't tip a query over. They are only where
+# an import starts: other accounts may allow less, so a refused window is
+# halved and retried (see _async_import).
+MAX_QUERY_DAYS = {"HALF_HOURLY": 7, "HOURLY": 7, "DAILY": 90, "MONTHLY": 900}
 DEFAULT_QUERY_DAYS = 7
